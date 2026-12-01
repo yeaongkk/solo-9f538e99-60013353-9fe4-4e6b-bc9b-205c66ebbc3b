@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>EndpointSlice 选路演练台</title>
+<style>
+  :root { --bg:#0f1420; --panel:#182033; --line:#2a3650; --fg:#e6ebf5; --muted:#8fa0bd;
+          --ok:#3fb96f; --warn:#e0a13c; --err:#e05d5d; --accent:#4f8cff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:14px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  header { padding:16px 24px; border-bottom:1px solid var(--line); display:flex;
+           align-items:baseline; gap:14px; flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; }
+  header .sub { color:var(--muted); font-size:12px; }
+  .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; padding:16px 24px; }
+  @media (max-width:1000px){ .grid{grid-template-columns:1fr;} }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .panel h2 { font-size:14px; margin:0 0 12px; color:var(--accent); letter-spacing:.5px; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th,td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  .badge { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; }
+  .badge.ok { background:rgba(63,185,111,.15); color:var(--ok); }
+  .badge.warn { background:rgba(224,161,60,.15); color:var(--warn); }
+  .badge.err { background:rgba(224,93,93,.15); color:var(--err); }
+  .kv { display:grid; grid-template-columns:160px 1fr; gap:4px 12px; font-size:12.5px; }
+  .kv .k { color:var(--muted); }
+  input,select,button,textarea { font:inherit; }
+  input[type=text],input[type=number],textarea,select {
+    width:100%; background:#0e1525; color:var(--fg); border:1px solid var(--line);
+    border-radius:6px; padding:7px 9px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:8px 0 3px; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:6px;
+           padding:8px 14px; cursor:pointer; margin:8px 6px 0 0; }
+  button.ghost { background:#2a3650; }
+  button.danger { background:var(--err); }
+  button.warn { background:var(--warn); color:#1a1a1a; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; }
+  .row > div { flex:1; min-width:120px; }
+  pre.log { background:#0e1525; border:1px solid var(--line); border-radius:8px;
+            padding:10px; max-height:260px; overflow:auto; font-size:11.5px; margin:0;
+            white-space:pre-wrap; }
+  .muted { color:var(--muted); font-size:12px; }
+  #toast { position:fixed; right:20px; bottom:20px; max-width:380px; }
+  .toast-item { background:#22304d; border:1px solid var(--line); border-radius:8px;
+                padding:10px 14px; margin-top:8px; font-size:12.5px; }
+  .toast-item.err { border-color:var(--err); } .toast-item.ok { border-color:var(--ok); }
+  .pill { font-family:ui-monospace,monospace; }
+</style>
+</head>
+<body>
+<header>
+  <h1>EndpointSlice 选路演练台</h1>
+  <span class="sub">单 Service · 双分片 · List/Watch · 断线续接 · 410 重列 · 重列期 503 不补发</span>
+  <span id="syncBadge" class="badge warn">同步中…</span>
+</header>
+
+<div class="grid">
+
+  <!-- 状态 -->
+  <section class="panel">
+    <h2>① 名单与选路状态（网关视角，每秒刷新）</h2>
+    <div class="kv" id="kv"></div>
+    <h2 style="margin-top:14px">分片明细 / 合并后的 Ready 端点</h2>
+    <table><thead><tr><th>分片</th><th>端点 (IP:port)</th><th>Ready</th></tr></thead>
+      <tbody id="shardRows"></tbody></table>
+    <p class="muted" id="mergedLine"></p>
+    <h2 style="margin-top:14px">网关事件日志</h2>
+    <pre class="log" id="trackerLog"></pre>
+  </section>
+
+  <!-- 控制 -->
+  <section class="panel">
+    <h2>② 改分片（同一 IP:port 跨分片去重；任一片 Ready 即可接单）</h2>
+    <div class="row">
+      <div><label>分片名</label>
+        <select id="shardName">
+          <option>orders-shard-0</option><option>orders-shard-1</option>
+          <option>orders-shard-2</option>
+        </select></div>
+      <div><label>后端地址（IP/主机名）</label><input type="text" id="epIp" value="backend-a"></div>
+      <div><label>端口</label><input type="number" id="epPort" value="8000"></div>
+      <div><label>Ready</label><select id="epReady"><option value="true">true</option><option value="false">false</option></select></div>
+    </div>
+    <div class="row">
+      <button onclick="putShard()">写入分片</button>
+      <button class="danger" onclick="removeShard()">删除该分片</button>
+      <button class="ghost" onclick="presetRemoveB()">一键摘除 B（跨分片演练）</button>
+    </div>
+
+    <h2 style="margin-top:18px">③ Watch 控制</h2>
+    <div class="row">
+      <button class="warn" onclick="disconnect()">断开 Watch（RV 续接）</button>
+      <button class="danger" onclick="trigger410()">触发 410（强制重列）</button>
+    </div>
+    <div class="row">
+      <div><label>下一次重列人为延迟（秒，0 关闭）</label>
+        <input type="number" id="relistDelay" value="0" step="0.5" min="0"></div>
+      <button class="ghost" onclick="setDelay()">应用延迟</button>
+    </div>
+    <p class="muted">推荐演练：先把延迟设为 8 秒 → 触发 410 → 立刻到④提交一个选路时限 2 秒的单子，观察 503 且事后无补发。</p>
+
+    <h2 style="margin-top:18px">④ 试单</h2>
+    <div class="row">
+      <div><label>单号</label><input type="text" id="orderNo" value="WO-0001"></div>
+      <div><label>选路时限（秒）</label><input type="number" id="deadline" value="3" step="0.5" min="0.1"></div>
+      <div><label>后端处理延迟（秒，验证已转发单照常等回执）</label>
+        <input type="number" id="backendDelay" value="0" step="0.5" min="0"></div>
+    </div>
+    <div class="row"><button onclick="submitOrder()">提交工单</button>
+      <button class="ghost" onclick="resetAll()">重置环境与记录</button></div>
+    <pre class="log" id="orderResult" style="margin-top:10px;max-height:140px"></pre>
+  </section>
+
+  <!-- 后端实收 -->
+  <section class="panel" style="grid-column:1/-1">
+    <h2>⑤ 后端实收记录（以两个 HTTP 后端自身落库为准）</h2>
+    <table><thead><tr><th>后端</th><th>序号</th><th>单号</th><th>详情</th><th>实收时间</th></tr></thead>
+      <tbody id="recordRows"></tbody></table>
+    <p class="muted" id="recordHint"></p>
+  </section>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+async function api(path, opts={}) {
+  const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
+  const data = await r.json().catch(()=>({}));
+  return {ok:r.ok, status:r.status, data};
+}
+function toast(msg, ok=true) {
+  const el = document.createElement('div');
+  el.className = 'toast-item ' + (ok?'ok':'err');
+  el.textContent = msg; $('toast').appendChild(el);
+  setTimeout(()=>el.remove(), 4000);
+}
+const fmt = t => new Date(t*1000).toLocaleTimeString('zh-CN', {hour12:false}) +
+                 '.' + String(Math.floor((t*1000)%1000)).padStart(3,'0');
+
+async function refresh() {
+  try {
+    const [{data:st}, {data:mock}, {data:rec}] = await Promise.all([
+      api('/status'), api('/mock/state'), api('/backends/records')]);
+    const t = st.tracker;
+    $('syncBadge').className = 'badge ' + (t.relisting ? 'warn' : 'ok');
+    $('syncBadge').textContent = t.relisting ? '重列中（新单等待完整名单）' : '名单已同步';
+    $('kv').innerHTML = [
+      ['最后已应用 RV', `<span class="pill">${t.appliedResourceVersion}</span>`],
+      ['Mock 端最新 RV / Gone 水位', `<span class="pill">${mock.resourceVersion} / ${mock.goneBelow}</span>`],
+      ['已完成首次 List', t.hasSynced],
+      ['重列次数 / Watch 重连次数', `${t.relistCount} / ${t.watchReconnectCount}`],
+      ['List 人为延迟', mock.relistDelaySeconds + ' s'],
+      ['已接受 / 重列超时503 / 无端点503 / 转发失败',
+        `${st.metrics.accepted} / ${st.metrics.rejected_relist_timeout} / ${st.metrics.rejected_no_endpoint} / ${st.metrics.forward_errors}`],
+    ].map(([k,v])=>`<div class="k">${k}</div><div>${v}</div>`).join('');
+
+    const rows = [];
+    for (const [name, eps] of Object.entries(t.shards)) {
+      if (!eps.length) { rows.push(`<tr><td>${name}</td><td class="muted">（空分片）</td><td></td></tr>`); continue; }
+      eps.forEach((ep,i)=>rows.push(
+        `<tr><td>${i===0?name:''}</td><td class="pill">${ep.ip}:${ep.port}</td>
+         <td><span class="badge ${ep.ready?'ok':'err'}">${ep.ready?'Ready':'NotReady'}</span></td></tr>`));
+    }
+    $('shardRows').innerHTML = rows.join('') || '<tr><td colspan=3 class=muted>暂无分片</td></tr>';
+    $('mergedLine').textContent = '合并去重后的 Ready 端点：' +
+      (t.readyEndpoints.map(e=>e.ip+':'+e.port).join('  ·  ') || '（空）');
+
+    $('trackerLog').textContent = t.log.map(l=>`[${fmt(l.at)}] ${l.message}`).join('\n') || '暂无日志';
+
+    const recRows = [];
+    for (const b of rec.backends) {
+      if (b.error) { recRows.push(`<tr><td>${b.backend}</td><td colspan=4 class="muted">查询失败：${b.error}</td></tr>`); continue; }
+      (b.records||[]).forEach(r=>recRows.push(
+        `<tr><td>${r.backend}</td><td>${r.seq}</td><td class="pill">${r.order_no}</td>
+         <td>${r.detail||''}</td><td>${fmt(r.received_at)}</td></tr>`));
+    }
+    $('recordRows').innerHTML = recRows.join('') || '<tr><td colspan=5 class=muted>后端暂无实收记录</td></tr>';
+    const counts = rec.backends.map(b=>`${b.backend}: ${b.count ?? '-'} 单`).join('　');
+    $('recordHint').textContent = counts + '（503 的工单不会出现在这里——网关未转发且不补发）';
+  } catch(e) { /* 刷新失败保留下一周期重试 */ }
+}
+
+async function putShard() {
+  const body = {name:$('shardName').value,
+    endpoints:[{addresses:[$('epIp').value], conditions:{ready:$('epReady').value==='true'}}],
+    ports:[{port:Number($('epPort').value), protocol:'TCP'}]};
+  const r = await api('/mock/shard', {method:'POST', body:JSON.stringify(body)});
+  toast('写入分片：' + (r.ok?'成功':JSON.stringify(r.data)), r.ok); refresh();
+}
+async function removeShard() {
+  const r = await api('/mock/remove', {method:'POST', body:JSON.stringify({name:$('shardName').value})});
+  toast('删除分片：' + (r.ok?'成功':JSON.stringify(r.data)), r.ok); refresh();
+}
+async function presetRemoveB() {
+  $('shardName').value = 'orders-shard-1'; await removeShard();
+}
+async function disconnect() {
+  const r = await api('/mock/disconnect', {method:'POST', body:'{}'});
+  toast('Watch 已断开，网关应从最后 RV 续接'); refresh();
+}
+async function trigger410() {
+  const r = await api('/mock/trigger-410', {method:'POST', body:'{}'});
+  toast('已触发 410，网关开始重列'); refresh();
+}
+async function setDelay() {
+  const r = await api('/mock/relist-delay', {method:'POST',
+    body:JSON.stringify({seconds:Number($('relistDelay').value)})});
+  toast('重列延迟已设置：' + r.data.relistDelaySeconds + ' s'); refresh();
+}
+async function submitOrder() {
+  const body = {order_no:$('orderNo').value, detail:'来自演练台',
+    routing_deadline_seconds:Number($('deadline').value),
+    backend_delay:Number($('backendDelay').value)};
+  const r = await api('/orders', {method:'POST', body:JSON.stringify(body)});
+  $('orderResult').textContent =
+    `HTTP ${r.status}\n` + JSON.stringify(r.data, null, 2);
+  toast(r.ok ? `工单 ${body.order_no} 已转发` : `工单被拒（HTTP ${r.status}，不补发）`, r.ok);
+  // 自增单号方便连续试单
+  const n = Number(body.order_no.replace(/\D/g,'')) || 0;
+  $('orderNo').value = 'WO-' + String(n+1).padStart(4,'0');
+  refresh();
+}
+async function resetAll() {
+  await api('/mock/reset', {method:'POST', body:'{}'});
+  await api('/backends/records/reset', {method:'POST', body:'{}'});
+  toast('已重置分片与实收记录'); refresh();
+}
+refresh(); setInterval(refresh, 1000);
+</script>
+</body>
+</html>

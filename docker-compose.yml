@@ -1,0 +1,52 @@
+services:
+  mock-apiserver:
+    build: .
+    command: uvicorn app.mock_apiserver:app --host 0.0.0.0 --port 8000
+    environment:
+      BACKEND_A_HOST: backend-a
+      BACKEND_B_HOST: backend-b
+      BACKEND_PORT: "8000"
+    ports:
+      - "18080:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
+  backend-a:
+    build: .
+    command: uvicorn app.backend:app --host 0.0.0.0 --port 8000
+    environment:
+      BACKEND_NAME: backend-a
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
+  backend-b:
+    build: .
+    command: uvicorn app.backend:app --host 0.0.0.0 --port 8000
+    environment:
+      BACKEND_NAME: backend-b
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
+  gateway:
+    build: .
+    command: uvicorn app.gateway:app --host 0.0.0.0 --port 8000
+    depends_on:
+      mock-apiserver:
+        condition: service_healthy
+      backend-a:
+        condition: service_healthy
+      backend-b:
+        condition: service_healthy
+    environment:
+      MOCK_APISERVER_URL: http://mock-apiserver:8000
+    ports:
+      - "8080:8000"

@@ -1,0 +1,6 @@
+.run/
+__pycache__/
+*.pyc
+.git/
+.venv/
+venv/
