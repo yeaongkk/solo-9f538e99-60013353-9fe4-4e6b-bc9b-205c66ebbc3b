@@ -193,6 +193,26 @@ async def ctl_reset():
 
 
 # ---------------------------------------------------------------------------
+# 换位（swap）演练：编排逻辑在 mock-apiserver 控制面，网关只做代理
+# ---------------------------------------------------------------------------
+@app.get("/mock/swap/sample")
+async def ctl_swap_sample():
+    assert _forward_client is not None
+    resp = await _forward_client.get(f"{MOCK_APISERVER}/control/swap/sample", timeout=10.0)
+    return JSONResponse(status_code=resp.status_code, content=resp.json())
+
+
+@app.post("/mock/swap/start")
+async def ctl_swap_start(payload: Dict[str, Any]):
+    return await _proxy_control("swap/start", payload)
+
+
+@app.post("/mock/swap/resume")
+async def ctl_swap_resume():
+    return await _proxy_control("swap/resume", {})
+
+
+# ---------------------------------------------------------------------------
 # 后端实收记录（按 EndpointSlice 里出现过的后端地址抓取）
 # ---------------------------------------------------------------------------
 @app.get("/backends/records")

@@ -9,6 +9,9 @@
   T4 Watch 断线：从最后已应用 RV 续接，断线期间的变更续接后生效
   T5 410 + 拖慢重列：选路时限到期 => 503；重列完成后核对后端从未收到该单（不补发）
   T6 已转发工单：重列期间照常等后端回执
+  T7 换位（swap）一轮：样例两片四地址同端口；逐事件合并端点及 Ready 与基线一致；
+     临时片借放/清除、锁分片、其他分片可编辑、工单照常转发、终态端点确实互换
+  T8 换位中断续办：首次写完原分片 A 后中断，已写分片保留；续办完成；重复续办 no-op
 用法: python3 smoke_test.py [gateway_base_url]
 """
 from __future__ import annotations
@@ -88,6 +91,33 @@ def reset_all() -> None:
     call("POST", "/mock/reset", {})
     call("POST", "/backends/records/reset", {})
     time.sleep(0.6)
+
+
+def write_swap_sample() -> dict:
+    """从 mock 取换位样例并逐片写入，返回样例 payload。"""
+    _, sample = call("GET", "/mock/swap/sample")
+    for name, body in sample["shards"].items():
+        code, resp = call("POST", "/mock/shard", {"name": name, **body})
+        assert code == 200, resp
+    time.sleep(0.4)
+    return sample
+
+
+def mock_state() -> dict:
+    _, st = call("GET", "/mock/state")
+    return st
+
+
+def ready_key_set(st: dict) -> set:
+    return {(e["ip"], e["port"]) for e in st["tracker"]["readyEndpoints"]}
+
+
+def shard_endpoint_pairs(st: dict) -> dict:
+    return {
+        name: [(ep["addresses"][0], ep["conditions"]["ready"])
+               for ep in v["endpoints"]]
+        for name, v in st["shards"].items()
+    }
 
 
 def main() -> int:
@@ -231,6 +261,182 @@ def main() -> int:
     check("T6 后端确实实收",
           any("T6-INFLIGHT" in v for v in rec.values()), str(rec))
     call("POST", "/mock/relist-delay", {"seconds": 0})
+    reset_all()
+
+    # ---------------- T7 换位一轮（无中断） ----------------
+    print("T7 端点换位：逐事件不变量 + 锁 + 试单 + 终态互换")
+    reset_all(); wait_synced()
+    sample = write_swap_sample()
+    # 样例约束：同端口、四个不同地址、每片 2 个端点
+    port = sample["shards"]["orders-shard-0"]["ports"][0]["port"]
+    addrs = [ep["addresses"][0] for sh in sample["shards"].values() for ep in sh["endpoints"]]
+    check("T7 样例四个地址互不相同", len(set(addrs)) == 4, str(addrs))
+    check("T7 样例两片同端口",
+          all(sh["ports"][0]["port"] == port for sh in sample["shards"].values()))
+    check("T7 样例每片两个端点",
+          all(len(sh["endpoints"]) == 2 for sh in sample["shards"].values()))
+    not_ready = [ep["addresses"][0] for sh in sample["shards"].values()
+                 for ep in sh["endpoints"] if not ep["conditions"]["ready"]]
+    check("T7 样例含一个 NotReady 端点", len(not_ready) == 1, str(not_ready))
+
+    _, st0 = call("GET", "/status")
+    baseline_ready = ready_key_set(st0)
+    # 样例可直接试单：Ready 端点轮询接单，NotReady 地址永不被选中
+    hits = set()
+    for i in range(6):
+        code, body = order(f"T7-{i}")
+        check(f"T7 样例试单 {i} 200", code == 200, str(body.get("gateway")))
+        hits.add(body["gateway"]["endpoint"]["ip"])
+    check("T7 试单只走 Ready 地址（NotReady 永不选中）",
+          hits == set(addrs) - set(not_ready), str(hits))
+
+    # 非法换位全部 422/409，且不产生写入
+    code, _ = call("POST", "/mock/swap/start",
+                   {"shardA": "orders-shard-0", "shardB": "orders-shard-0",
+                    "indexA": 0, "indexB": 0})
+    check("T7 同片互换 422", code == 422)
+    call("POST", "/mock/shard", {
+        "name": "orders-shard-2",
+        "endpoints": [{"addresses": ["127.0.0.9"], "conditions": {"ready": True}}],
+        "ports": [{"port": port, "protocol": "TCP"}]})
+    code, _ = call("POST", "/mock/swap/start",
+                   {"shardA": "orders-shard-0", "shardB": "orders-shard-2",
+                    "indexA": 0, "indexB": 0})
+    check("T7 非满分片 422", code == 422)
+    code, _ = call("POST", "/mock/shard", {
+        "name": "orders-shard-3",
+        "endpoints": [
+            {"addresses": ["127.0.0.5"], "conditions": {"ready": True}},
+            {"addresses": ["127.0.0.6"], "conditions": {"ready": True}},
+            {"addresses": ["127.0.0.7"], "conditions": {"ready": True}}],
+        "ports": [{"port": port, "protocol": "TCP"}]})
+    check("T7 单片超 2 端点 422", code == 422)
+    call("POST", "/mock/remove", {"name": "orders-shard-2"})
+
+    # 开始一轮无中断换位：A#1 <-> B#0
+    code, rnd = call("POST", "/mock/swap/start",
+                     {"shardA": "orders-shard-0", "shardB": "orders-shard-1",
+                      "indexA": 1, "indexB": 0})
+    check("T7 换位一轮 200 且 done", code == 200 and rnd["status"] == "done",
+          rnd.get("status", ""))
+    check("T7 恰好四个换位事件（临时片 ADDED/两 MODIFIED/临时片 DELETED）",
+          len(rnd["events"]) == 4, str([(e["op"], e["shard"]) for e in rnd["events"]]))
+    check("T7 每条事件前后合并签名都等于基线",
+          all(e["invariantHeld"] and
+              e["mergedBefore"] == e["mergedAfter"] == rnd["baselineSignature"]
+              for e in rnd["events"]))
+    check("T7 四个事件 RV 单调递增（Watch 逐片发布）",
+          [e["rv"] for e in rnd["events"]] == sorted(e["rv"] for e in rnd["events"])
+          and len({e["rv"] for e in rnd["events"]}) == 4)
+
+    time.sleep(0.5)
+    _, st1 = call("GET", "/status")
+    check("T7 网关侧合并 Ready 端点与换位前完全一致",
+          ready_key_set(st1) == baseline_ready,
+          f"{baseline_ready} -> {ready_key_set(st1)}")
+    mst = mock_state()
+    check("T7 临时分片换完即删", "orders-swap-tmp" not in mst["shards"])
+    pairs = shard_endpoint_pairs(mst)
+    check("T7 端点确实互换（A#1 拿到 B#0 的地址）",
+          pairs["orders-shard-0"][1] == ("127.0.0.3", True), str(pairs))
+    check("T7 端点确实互换（B#0 拿到 A#1 的地址）",
+          pairs["orders-shard-1"][0] == ("127.0.0.2", True), str(pairs))
+    check("T7 终态解锁，普通写入恢复",
+          call("POST", "/mock/shard", {
+              "name": "orders-shard-2",
+              "endpoints": [{"addresses": ["127.0.0.9"],
+                             "conditions": {"ready": True}}],
+              "ports": [{"port": port, "protocol": "TCP"}]})[0] == 200)
+    call("POST", "/mock/remove", {"name": "orders-shard-2"})
+    # 换位后工单照常转发
+    code, body = order("T7-AFTER")
+    check("T7 换位后工单照常 200 转发", code == 200, str(body.get("gateway")))
+    rec = records()
+    check("T7 后端实收试单与换位后工单",
+          any("T7-AFTER" in v for v in rec.values()), str(rec))
+
+    # ---------------- T8 换位中断与续办 ----------------
+    print("T8 换位中断续办：保留已写分片，重复续办只换一次")
+    reset_all(); wait_synced()
+    write_swap_sample()
+    time.sleep(0.3)
+    _, st0 = call("GET", "/status")
+    baseline_ready = ready_key_set(st0)
+    rv_before = mock_state()["resourceVersion"]
+
+    # interruptAfter=2：临时片 ADDED + 首次写完原分片 A 之后中断
+    code, rnd = call("POST", "/mock/swap/start",
+                     {"shardA": "orders-shard-0", "shardB": "orders-shard-1",
+                      "indexA": 0, "indexB": 1, "interruptAfter": 2})
+    check("T8 首轮返回 interrupted 且停在第 2 步",
+          code == 200 and rnd["status"] == "interrupted" and rnd["nextStep"] == 2,
+          str(rnd.get("status")))
+    mst = mock_state()
+    check("T8 已写分片保留（临时片在、片 A 已改、片 B 未动）",
+          "orders-swap-tmp" in mst["shards"]
+          and mst["shards"]["orders-shard-0"]["endpoints"][0]["addresses"] == ["127.0.0.4"]
+          and [e["addresses"][0] for e in mst["shards"]["orders-shard-1"]["endpoints"]]
+              == ["127.0.0.3", "127.0.0.4"],
+          str(shard_endpoint_pairs(mst)))
+    time.sleep(0.5)
+    _, st_mid = call("GET", "/status")
+    check("T8 中断态合并 Ready 与基线一致（NotReady/Ready 不漂移）",
+          ready_key_set(st_mid) == baseline_ready)
+    # 锁：两片+临时片拒绝普通改/删；其他分片照常
+    code_locked = [
+        call("POST", "/mock/shard", {
+            "name": "orders-shard-0",
+            "endpoints": [{"addresses": ["127.0.0.9"],
+                           "conditions": {"ready": True}}],
+            "ports": [{"port": port, "protocol": "TCP"}]})[0],
+        call("POST", "/mock/remove", {"name": "orders-swap-tmp"})[0],
+        call("POST", "/mock/remove", {"name": "orders-shard-1"})[0],
+    ]
+    check("T8 换位期间两片+临时片只接受本轮修改（409 x3）",
+          code_locked == [409, 409, 409], str(code_locked))
+    code_other, _ = call("POST", "/mock/shard", {
+        "name": "orders-shard-2",
+        "endpoints": [{"addresses": ["127.0.0.9"], "conditions": {"ready": True}}],
+        "ports": [{"port": port, "protocol": "TCP"}]})
+    check("T8 其他分片照常编辑", code_other == 200)
+    code_other, _ = call("POST", "/mock/remove", {"name": "orders-shard-2"})
+    check("T8 其他分片照常删除", code_other == 200)
+    code, _ = call("POST", "/mock/swap/start",
+                   {"shardA": "orders-shard-0", "shardB": "orders-shard-1",
+                    "indexA": 1, "indexB": 0})
+    check("T8 一轮未结束不能再开新轮（409）", code == 409)
+    # 中断期间工单照常转发
+    code, body = order("T8-DURING")
+    check("T8 中断期间工单照常 200", code == 200, str(body.get("gateway")))
+
+    # 续办：完成剩余两步
+    code, r1 = call("POST", "/mock/swap/resume", {})
+    check("T8 续办完成 done", code == 200 and r1["status"] == "done"
+          and r1["nextStep"] == 4, str(r1.get("status")))
+    check("T8 全轮仍是四个事件且不变量全程成立",
+          len(r1["events"]) == 4 and all(e["invariantHeld"] for e in r1["events"]))
+    rv_after_first = mock_state()["resourceVersion"]
+    check("T8 续办确实推进了 RV", rv_after_first > rv_before)
+    # 重复续办：no-op，不产生新事件/RV
+    code, r2 = call("POST", "/mock/swap/resume", {})
+    rv_after_second = mock_state()["resourceVersion"]
+    check("T8 重复续办 no-op 且 RV 不变",
+          code == 200 and r2["noop"] is True and rv_after_second == rv_after_first
+          and len(r2["events"]) == 4,
+          f"rv {rv_after_first} -> {rv_after_second}")
+    time.sleep(0.5)
+    _, st2 = call("GET", "/status")
+    check("T8 终态合并 Ready 与本轮基线一致",
+          ready_key_set(st2) == baseline_ready)
+    mst = mock_state()
+    check("T8 临时分片已清", "orders-swap-tmp" not in mst["shards"])
+    pairs = shard_endpoint_pairs(mst)
+    check("T8 端点互换落位",
+          pairs["orders-shard-0"][0] == ("127.0.0.4", False)
+          and pairs["orders-shard-1"][1] == ("127.0.0.1", True), str(pairs))
+    rec = records()
+    check("T8 中断期间的工单后端确实实收",
+          any("T8-DURING" in v for v in rec.values()), str(rec))
     reset_all()
 
     print("\n".join(RESULTS))

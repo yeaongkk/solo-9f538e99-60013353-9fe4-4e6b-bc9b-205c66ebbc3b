@@ -6,6 +6,12 @@ services:
       BACKEND_A_HOST: backend-a
       BACKEND_B_HOST: backend-b
       BACKEND_PORT: "8000"
+      # 换位样例：同端口、四个不同地址，分别指向四个真实后端
+      SWAP_SAMPLE_HOST_1: backend-a
+      SWAP_SAMPLE_HOST_2: backend-b
+      SWAP_SAMPLE_HOST_3: backend-c
+      SWAP_SAMPLE_HOST_4: backend-d
+      SWAP_SAMPLE_PORT: "8000"
     ports:
       - "18080:8000"
     healthcheck:
@@ -36,6 +42,28 @@ services:
       timeout: 2s
       retries: 10
 
+  backend-c:
+    build: .
+    command: uvicorn app.backend:app --host 0.0.0.0 --port 8000
+    environment:
+      BACKEND_NAME: backend-c
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
+  backend-d:
+    build: .
+    command: uvicorn app.backend:app --host 0.0.0.0 --port 8000
+    environment:
+      BACKEND_NAME: backend-d
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
   gateway:
     build: .
     command: uvicorn app.gateway:app --host 0.0.0.0 --port 8000
@@ -45,6 +73,10 @@ services:
       backend-a:
         condition: service_healthy
       backend-b:
+        condition: service_healthy
+      backend-c:
+        condition: service_healthy
+      backend-d:
         condition: service_healthy
     environment:
       MOCK_APISERVER_URL: http://mock-apiserver:8000

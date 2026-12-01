@@ -53,7 +53,7 @@
 <body>
 <header>
   <h1>EndpointSlice 选路演练台</h1>
-  <span class="sub">单 Service · 双分片 · List/Watch · 断线续接 · 410 重列 · 重列期 503 不补发</span>
+  <span class="sub">单 Service · 双分片 · List/Watch · 断线续接 · 410 重列 · 重列期 503 不补发 · 端点换位演练</span>
   <span id="syncBadge" class="badge warn">同步中…</span>
 </header>
 
@@ -73,7 +73,7 @@
 
   <!-- 控制 -->
   <section class="panel">
-    <h2>② 改分片（同一 IP:port 跨分片去重；任一片 Ready 即可接单）</h2>
+    <h2>② 改分片（同一 IP:port 跨分片去重；任一片 Ready 即可接单；每片最多 2 个端点）</h2>
     <div class="row">
       <div><label>分片名</label>
         <select id="shardName">
@@ -116,10 +116,40 @@
 
   <!-- 后端实收 -->
   <section class="panel" style="grid-column:1/-1">
-    <h2>⑤ 后端实收记录（以两个 HTTP 后端自身落库为准）</h2>
+    <h2>⑤ 后端实收记录（以四个 HTTP 后端自身落库为准）</h2>
     <table><thead><tr><th>后端</th><th>序号</th><th>单号</th><th>详情</th><th>实收时间</th></tr></thead>
       <tbody id="recordRows"></tbody></table>
     <p class="muted" id="recordHint"></p>
+  </section>
+
+  <!-- 换位演练 -->
+  <section class="panel" style="grid-column:1/-1">
+    <h2>⑥ 换位演练：两个满分片各选一个端点互换（同端口 · 四地址互不相同 · 每片最多 2 端点）</h2>
+    <div class="row">
+      <button onclick="loadSwapSample()">写入换位样例（两个满分片，可直接到④试单）</button>
+      <span class="muted" id="sampleHint"></span>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <div><label>分片 A</label><select id="swapShardA"></select></div>
+      <div><label>A 中被换走的端点</label><select id="swapIdxA"></select></div>
+      <div><label>分片 B</label><select id="swapShardB"></select></div>
+      <div><label>B 中被换走的端点</label><select id="swapIdxB"></select></div>
+    </div>
+    <div class="row">
+      <div style="flex:2"><label style="color:var(--warn)">
+        <input type="checkbox" id="swapInterrupt" style="width:auto" checked>
+        模拟中断：首次写完原分片 A 后停手（已写分片保留，可续办同一轮；重复续办只换一次）</label></div>
+    </div>
+    <div class="row">
+      <button onclick="startSwap()">开始一轮换位</button>
+      <button class="ghost" onclick="resumeSwap()">续办本轮</button>
+      <span class="muted">换位期间这两片（含临时分片）只接受本轮修改，其他分片照常编辑；一轮结束前不能再开新轮。</span>
+    </div>
+    <div id="swapStatus" class="muted" style="margin-top:8px">暂无换位轮次。</div>
+    <table style="margin-top:8px"><thead>
+      <tr><th>步骤</th><th>RV</th><th>事件</th><th>分片</th><th>动作</th>
+      <th>事件前合并签名</th><th>事件后合并签名</th><th>不变量</th></tr></thead>
+      <tbody id="swapEventRows"></tbody></table>
   </section>
 </div>
 
@@ -181,6 +211,12 @@ async function refresh() {
     $('recordRows').innerHTML = recRows.join('') || '<tr><td colspan=5 class=muted>后端暂无实收记录</td></tr>';
     const counts = rec.backends.map(b=>`${b.backend}: ${b.count ?? '-'} 单`).join('　');
     $('recordHint').textContent = counts + '（503 的工单不会出现在这里——网关未转发且不补发）';
+
+    // ⑥ 换位面板
+    mockShards = mock.shards || {};
+    swapState = mock.swapRound || null;
+    fillSwapSelects();
+    renderSwap();
   } catch(e) { /* 刷新失败保留下一周期重试 */ }
 }
 
@@ -229,6 +265,106 @@ async function resetAll() {
   await api('/backends/records/reset', {method:'POST', body:'{}'});
   toast('已重置分片与实收记录'); refresh();
 }
+
+// ---------------- ⑥ 换位演练 ----------------
+let swapState = null;       // 最近一次 /mock/state 里的 swapRound
+let mockShards = {};        // mock 侧分片（含临时分片）
+const epLabel = ep => {
+  const addr = (ep.addresses||[]).join(',');
+  const ready = ep.conditions && ep.conditions.ready;
+  return `${addr} · ${ready ? 'Ready' : 'NotReady'}`;
+};
+function fillSwapSelects() {
+  const names = Object.keys(mockShards).filter(n => n !== 'orders-swap-tmp');
+  const mk = (sel, preferred) => {
+    const prev = sel.value;
+    sel.innerHTML = names.map(n => `<option ${n===preferred?'selected':''}>${n}</option>`).join('');
+    if (names.includes(prev)) sel.value = prev;
+  };
+  mk($('swapShardA'), 'orders-shard-0');
+  mk($('swapShardB'), 'orders-shard-1');
+  const fillIdx = (selSel, idxSel) => {
+    const shard = mockShards[selSel.value];
+    const prev = idxSel.value;
+    idxSel.innerHTML = shard ? shard.endpoints.map((ep,i)=>
+      `<option value="${i}">#${i} ${epLabel(ep)}</option>`).join('') : '';
+    if ([...idxSel.options].some(o => o.value === prev)) idxSel.value = prev;
+  };
+  fillIdx($('swapShardA'), $('swapIdxA'));
+  fillIdx($('swapShardB'), $('swapIdxB'));
+}
+$('swapShardA').addEventListener('change', () => fillSwapSelects());
+$('swapShardB').addEventListener('change', () => fillSwapSelects());
+
+function sigText(sig) {
+  return sig.map(([ip,port,ready]) => `${ip}:${port}/${ready?'R':'N'}`).join('  ·  ') || '（空）';
+}
+function renderSwap() {
+  const active = swapState && !['done','aborted'].includes(swapState.status);
+  // 进行中的轮次：锁住选择，防止值班员改选到一半
+  ['swapShardA','swapShardB','swapIdxA','swapIdxB','swapInterrupt']
+    .forEach(id => $(id).disabled = !!active);
+  if (!swapState) {
+    $('swapStatus').className = 'muted';
+    $('swapStatus').textContent = '暂无换位轮次。';
+    $('swapEventRows').innerHTML = '<tr><td colspan=8 class=muted>暂无换位事件</td></tr>';
+    return;
+  }
+  const cls = {done:'ok', aborted:'err', interrupted:'warn', running:'warn'}[swapState.status] || 'warn';
+  const txt = {
+    done:'已完成（临时分片已清，只换了一次）',
+    aborted:'已中止（不变量校验失败，见事件表）',
+    interrupted:'已中断：已写分片保留中，点「续办本轮」继续（重复点只换一次）',
+    running:'换位进行中…',
+  }[swapState.status];
+  $('swapStatus').className = '';
+  $('swapStatus').innerHTML =
+    `<span class="badge ${cls}">${swapState.roundId} · ${txt}</span>
+     分片 ${swapState.shardA}#${swapState.indexA} ⇄ ${swapState.shardB}#${swapState.indexB}
+     ｜步骤 ${swapState.nextStep}/${swapState.plan.steps.length}
+     ｜基线合并签名：<span class="pill">${sigText(swapState.baselineSignature)}</span>
+     <div class="muted" style="margin-top:4px">${swapState.dryRun||''}</div>`;
+  const rows = swapState.events.map(ev => `
+    <tr><td>${ev.step}</td><td class="pill">${ev.rv}</td>
+      <td>${ev.op==='remove'?'DELETED':(ev.step===0?'ADDED':'MODIFIED')}</td>
+      <td class="pill">${ev.shard}</td><td>${ev.desc}</td>
+      <td class="pill" style="font-size:11px">${sigText(ev.mergedBefore)}</td>
+      <td class="pill" style="font-size:11px">${sigText(ev.mergedAfter)}</td>
+      <td><span class="badge ${ev.invariantHeld?'ok':'err'}">${ev.invariantHeld?'一致':'偏离'}</span></td>
+    </tr>`);
+  $('swapEventRows').innerHTML = rows.join('') ||
+    '<tr><td colspan=8 class=muted>本轮还没有发出换位事件</td></tr>';
+}
+
+async function loadSwapSample() {
+  const r = await api('/mock/swap/sample');
+  if (!r.ok) { toast('样例获取失败：' + JSON.stringify(r.data), false); return; }
+  for (const [name, body] of Object.entries(r.data.shards)) {
+    const w = await api('/mock/shard', {method:'POST', body:JSON.stringify({name, ...body})});
+    if (!w.ok) { toast(`样例写入 ${name} 被拒：${w.data.error||JSON.stringify(w.data)}`, false); return; }
+  }
+  $('sampleHint').textContent = r.data.hint;
+  toast('换位样例已写入：同端口四个不同地址，可直接到④试单');
+  refresh();
+}
+async function startSwap() {
+  const body = {
+    shardA: $('swapShardA').value, indexA: Number($('swapIdxA').value),
+    shardB: $('swapShardB').value, indexB: Number($('swapIdxB').value),
+  };
+  if ($('swapInterrupt').checked) body.interruptAfter = 2; // 首次写完原分片 A（第 2 个事件）后中断
+  const r = await api('/mock/swap/start', {method:'POST', body:JSON.stringify(body)});
+  if (!r.ok) { toast('换位被拒：' + (r.data.error || JSON.stringify(r.data)), false); }
+  else { toast(r.data.status === 'interrupted' ? '换位已在首个原分片写入后中断，可续办' : '换位轮次已完成'); }
+  refresh();
+}
+async function resumeSwap() {
+  const r = await api('/mock/swap/resume', {method:'POST', body:'{}'});
+  if (!r.ok) { toast('续办被拒：' + (r.data.error || JSON.stringify(r.data)), false); }
+  else { toast(r.data.status === 'done' ? '续办完成，换位结束（只换了一次）' : '续办返回：' + r.data.status); }
+  refresh();
+}
+
 refresh(); setInterval(refresh, 1000);
 </script>
 </body>
